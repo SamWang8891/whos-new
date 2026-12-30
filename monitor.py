@@ -3,10 +3,15 @@ import ipaddress
 import platform as _platform
 import queue
 import re
+import socket
 import subprocess
+import sys
 import threading
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
+from http.client import HTTPException
+from pathlib import Path
 from typing import Optional
 import tkinter as tk
 from tkinter import ttk, scrolledtext
@@ -75,9 +80,14 @@ def _build_ping_cmd(ip: str) -> list[str]:
 def _build_arp_cmd(ip: str) -> list[str]:
     if _SYSTEM == 'Windows':
         return ['arp', '-a', ip]
+    return ['arp', '-n', ip]  # -n: skip the slow DNS lookup
+
+
+def _build_name_cmd(ip: str) -> list[str]:
+    """mDNS reverse lookup: most LAN devices have no entry in regular DNS."""
     if _SYSTEM == 'Linux':
-        return ['arp', '-n', ip]
-    return ['arp', ip]  # macOS
+        return ['avahi-resolve', '-a', ip]
+    return ['dig', '+short', '+time=1', '+tries=2', '-p', '5353', '-x', ip, f'@{ip}']
 
 
 def ping_host(ip: str) -> bool:
@@ -95,17 +105,81 @@ def get_mac(ip: str) -> str:
     cmd = _build_arp_cmd(ip)
     try:
         result = subprocess.run(cmd, capture_output=True, text=True)
+        if 'incomplete' in result.stdout:
+            return '—'  # no ARP reply; any MAC listed is a leftover on another interface
         match = _MAC_RE.search(result.stdout)
         return match.group(0) if match else '—'
     except Exception:
         return '—'
 
 
+# MAC manufacturer list: downloaded next to this script unless Fedora's hwdata has it.
+OUI_FILES = [Path(__file__).with_name('oui.txt'), Path('/usr/share/hwdata/oui.txt')]
+OUI_URL = 'https://www.wireshark.org/download/automated/data/manuf'  # IEEE's site blocks Python
+# Matches IEEE lines ('A0-AD-9F   (hex)  Name') and Wireshark lines ('A0:AD:9F  Short  Name')
+_OUI_RE = re.compile(
+    r'^((?:[\dA-F]{2}[:-]){2}[\dA-F]{2})[ \t]+\S+[ \t]+(.+)$', re.MULTILINE
+)
+_brands: dict[str, str] = {}  # 'A0-AD-9F' -> manufacturer, filled by load_brands()
+
+
+def load_brands() -> None:
+    """Fill _brands from the list on disk, downloading it first if there is none. Slow."""
+    path = next((p for p in OUI_FILES if p.exists()), None)
+    try:
+        if path is None:
+            path = OUI_FILES[0]
+            with urllib.request.urlopen(OUI_URL, timeout=30) as response:
+                data = response.read()
+            if not _OUI_RE.search(data.decode('utf-8', errors='replace')):
+                raise ValueError('the download is not a manufacturer list')
+            part = path.with_suffix('.part')
+            part.write_bytes(data)
+            part.replace(path)  # never leave a half-written list behind
+        text = path.read_text(encoding='utf-8', errors='replace')
+        _brands.update((mac.replace(':', '-'), name) for mac, name in _OUI_RE.findall(text))
+    except (OSError, ValueError, HTTPException) as exc:
+        print(f'Brand names unavailable: {exc}', file=sys.stderr)
+
+
+def get_brand(mac: str) -> str:
+    """Return the manufacturer of a MAC address, or '—' if unknown."""
+    # ponytail: 24-bit prefixes only; small vendors that share one show as 'IEEE Registration
+    # Authority'. Add the IEEE MA-M/MA-S lists if that matters.
+    octets = [part.zfill(2).upper() for part in re.split('[:-]', mac)]  # macOS drops zeros
+    if len(octets) != 6:
+        return '—'
+    brand = _brands.get('-'.join(octets[:3]))
+    if brand:
+        return brand
+    # This bit marks a made-up address: phones randomise theirs, VMs and containers too
+    return '(private MAC)' if int(octets[0], 16) & 2 else '—'
+
+
+def get_hostname(ip: str) -> str:
+    """Return hostname from mDNS, else regular DNS, else '—'. Can take several seconds."""
+    try:
+        result = subprocess.run(_build_name_cmd(ip), capture_output=True, text=True, timeout=6)
+        words = result.stdout.split()
+        if result.returncode == 0 and words:
+            return words[-1].rstrip('.')
+    except Exception:
+        pass  # tool missing or timed out
+    try:
+        return socket.gethostbyaddr(ip)[0]
+    except OSError:
+        return '—'
+
+
 def scan_host(ip: str) -> dict:
-    """Ping host; if alive, fetch MAC. Returns {ip, alive, mac}."""
+    """Ping host, then check ARP. Returns {ip, alive, mac}.
+
+    An ARP entry counts as alive: firewalls often block ping, but every device on the
+    LAN must answer ARP. The ping comes first because it makes the OS refresh the entry.
+    """
     alive = ping_host(ip)
-    mac = get_mac(ip) if alive else '—'
-    return {'ip': ip, 'alive': alive, 'mac': mac}
+    mac = get_mac(ip)
+    return {'ip': ip, 'alive': alive or mac != '—', 'mac': mac}
 
 
 # ---------------------------------------------------------------------------
@@ -155,11 +229,23 @@ class MonitorApp:
         self.root = root
         self.root.title('IP Range Monitor')
         self.root.minsize(720, 520)
+        if _SYSTEM == 'Linux':  # Tk's default there is Emacs-style: jump to line start
+            self.root.event_delete('<<LineStart>>', '<Control-a>')
+            self.root.event_add('<<SelectAll>>', '<Control-a>')
 
         self._queue: queue.Queue = queue.Queue()
         self._stop_event = threading.Event()
         self._tracker = StateTracker()
         self._sweep_thread: Optional[threading.Thread] = None
+
+        # Name lookups are slow, so they run apart from the ping sweep.
+        # ponytail: one lookup each time a host comes ONLINE; add retries if names go missing
+        self._hostnames: dict[str, str] = {}
+        self._name_queue: queue.Queue = queue.Queue()
+        for _ in range(16):
+            threading.Thread(target=self._name_loop, daemon=True).start()
+
+        threading.Thread(target=load_brands, daemon=True).start()
 
         self._build_ui()
         self.root.protocol('WM_DELETE_WINDOW', self._on_close)
@@ -176,7 +262,10 @@ class MonitorApp:
 
         ttk.Label(ctrl, text='IP Range:').pack(side='left')
         self._range_var = tk.StringVar(value='192.168.1.0/24')
-        ttk.Entry(ctrl, textvariable=self._range_var, width=28).pack(side='left', padx=(4, 16))
+        range_box = ttk.Entry(ctrl, textvariable=self._range_var, width=28)
+        range_box.pack(side='left', padx=(4, 16))
+        for key in ('<Return>', '<KP_Enter>'):
+            range_box.bind(key, lambda _: self._toggle())
 
         ttk.Label(ctrl, text='Interval (s):').pack(side='left')
         self._interval_var = tk.IntVar(value=5)
@@ -198,25 +287,32 @@ class MonitorApp:
 
         self._log = scrolledtext.ScrolledText(
             log_frame, height=6, state='disabled', font=('Courier', 10), wrap='none',
+            exportselection=False,  # keep the highlight when text is selected in another app
             # background='white', foreground='black'
         )
         self._log.pack(fill='x')
         self._log.tag_configure('ONLINE', foreground='green')
         self._log.tag_configure('OFFLINE', foreground='red')
+        self._log.tag_raise('sel')  # readable text on the highlight
+        self._log.bind('<ButtonRelease-1>', self._highlight_event)
 
         # --- Live IP table ---
         table_frame = ttk.LabelFrame(self.root, text='Hosts', padding=4)
         table_frame.pack(fill='both', expand=True, padx=8, pady=(0, 8))
 
-        cols = ('ip', 'status', 'mac', 'last_seen')
-        self._tree = ttk.Treeview(table_frame, columns=cols, show='headings', selectmode='none')
+        cols = ('ip', 'hostname', 'status', 'mac', 'brand', 'last_seen')
+        self._tree = ttk.Treeview(table_frame, columns=cols, show='headings')
         self._tree.heading('ip', text='IP')
+        self._tree.heading('hostname', text='Hostname')
         self._tree.heading('status', text='Status')
         self._tree.heading('mac', text='MAC')
+        self._tree.heading('brand', text='Brand')
         self._tree.heading('last_seen', text='Last Seen')
         self._tree.column('ip', width=140, anchor='w')
+        self._tree.column('hostname', width=200, anchor='w')
         self._tree.column('status', width=80, anchor='center')
         self._tree.column('mac', width=170, anchor='w')
+        self._tree.column('brand', width=220, anchor='w')
         self._tree.column('last_seen', width=90, anchor='center')
 
         vsb = ttk.Scrollbar(table_frame, orient='vertical', command=self._tree.yview)
@@ -255,7 +351,7 @@ class MonitorApp:
             self._tree.delete(item)
         self._tracker = StateTracker()
         for ip in ips:
-            self._tree.insert('', 'end', iid=ip, values=(ip, '—', '—', '—'))
+            self._tree.insert('', 'end', iid=ip, values=(ip, '—', '—', '—', '—', '—'))
 
         self._stop_event.clear()
         self._sweep_thread = threading.Thread(
@@ -290,6 +386,11 @@ class MonitorApp:
             interval = max(1, self._interval_var.get())
             self._stop_event.wait(interval)
 
+    def _name_loop(self) -> None:
+        while True:
+            ip = self._name_queue.get()
+            self._queue.put({'ip': ip, 'hostname': get_hostname(ip)})
+
     # ------------------------------------------------------------------
     # Queue polling (main thread)
     # ------------------------------------------------------------------
@@ -298,19 +399,32 @@ class MonitorApp:
         try:
             while True:
                 result = self._queue.get_nowait()
-                event = self._tracker.update(result['ip'], result['alive'], result['mac'])
-                if event:
-                    self._append_log(event)
+                if 'hostname' in result:
+                    self._hostnames[result['ip']] = result['hostname']
+                else:
+                    event = self._tracker.update(result['ip'], result['alive'], result['mac'])
+                    if event:
+                        self._append_log(event)
+                        if result['alive']:
+                            self._name_queue.put(result['ip'])
                 self._update_row(result['ip'])
         except queue.Empty:
             pass
         self.root.after(200, self._poll)
 
+    def _highlight_event(self, click: tk.Event) -> None:
+        """Highlight the clicked line, unless the user dragged out their own selection."""
+        if not self._log.tag_ranges('sel'):
+            line = self._log.index(f'@{click.x},{click.y} linestart')
+            self._log.tag_add('sel', line, f'{line} +1 line')
+
     def _append_log(self, event: dict) -> None:
         line = f"[{event['time']}] {event['ip']:<18} {event['status']:<10} {event['mac']}\n"
+        at_bottom = self._log.yview()[1] == 1.0
         self._log.configure(state='normal')
         self._log.insert('end', line, event['status'])
-        self._log.see('end')
+        if at_bottom:  # don't scroll away from what the user is reading
+            self._log.see('end')
         self._log.configure(state='disabled')
 
     def _update_row(self, ip: str) -> None:
@@ -318,7 +432,10 @@ class MonitorApp:
         if state and self._tree.exists(ip):
             self._tree.item(
                 ip,
-                values=(ip, state['status'], state['mac'], state['last_seen']),
+                values=(
+                    ip, self._hostnames.get(ip, '—'),
+                    state['status'], state['mac'], get_brand(state['mac']), state['last_seen'],
+                ),
                 tags=(state['status'],),
             )
 

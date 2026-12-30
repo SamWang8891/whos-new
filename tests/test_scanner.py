@@ -29,7 +29,7 @@ def test_ping_cmd_windows():
 def test_arp_cmd_macos():
     with patch('monitor._SYSTEM', 'Darwin'):
         cmd = _build_arp_cmd('10.0.0.1')
-    assert cmd == ['arp', '10.0.0.1']
+    assert cmd == ['arp', '-n', '10.0.0.1']  # -n: no slow DNS lookup
 
 
 def test_arp_cmd_linux():
@@ -95,6 +95,18 @@ def test_get_mac_not_found():
     assert mac == '—'
 
 
+def test_get_mac_ignores_stale_entry_on_another_interface():
+    # The interface we just pinged through got no ARP reply, so the host is gone.
+    mock_result = MagicMock()
+    mock_result.stdout = (
+        "Address      HWtype  HWaddress           Flags Mask  Iface\n"
+        "10.0.0.1             (incomplete)                    br0\n"
+        "10.0.0.1     ether   aa:bb:cc:dd:ee:ff   C           wlo1\n"
+    )
+    with patch('monitor.subprocess.run', return_value=mock_result):
+        assert get_mac('10.0.0.1') == '—'
+
+
 def test_get_mac_subprocess_error():
     with patch('monitor.subprocess.run', side_effect=Exception("oops")):
         mac = get_mac('10.0.0.1')
@@ -110,8 +122,15 @@ def test_scan_host_alive():
     assert result == {'ip': '10.0.0.1', 'alive': True, 'mac': 'aa:bb:cc:dd:ee:ff'}
 
 
+def test_scan_host_alive_when_ping_is_blocked_but_arp_answers():
+    with patch('monitor.ping_host', return_value=False), \
+         patch('monitor.get_mac', return_value='aa:bb:cc:dd:ee:ff'):
+        result = scan_host('10.0.0.1')
+    assert result == {'ip': '10.0.0.1', 'alive': True, 'mac': 'aa:bb:cc:dd:ee:ff'}
+
+
 def test_scan_host_dead():
-    with patch('monitor.ping_host', return_value=False):
+    with patch('monitor.ping_host', return_value=False), \
+         patch('monitor.get_mac', return_value='—'):
         result = scan_host('10.0.0.1')
     assert result == {'ip': '10.0.0.1', 'alive': False, 'mac': '—'}
-    # get_mac should NOT be called for dead hosts
